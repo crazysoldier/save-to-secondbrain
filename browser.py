@@ -25,6 +25,13 @@ logger = logging.getLogger(__name__)
 
 COOKIES_FILE = Path(__file__).parent / "session_cookies.json"
 
+# X Article body, newest X web app first; "main" is the last resort
+_X_ARTICLE_SELECTORS = [
+    "[data-article-part='body']",
+    "[data-testid='twitterArticleRichTextView']",
+    "main",
+]
+
 # Selectors tried in order for general page extraction
 _CONTENT_SELECTORS = [
     "article",
@@ -292,58 +299,56 @@ def fetch_x_article(article_url: str) -> str:
     cookies = json.loads(COOKIES_FILE.read_text())
 
     with sync_playwright() as p:
+        # X answers 403 to headless browsers (since ~2026-11-10), so open a real
+        # window, parked off-screen so it doesn't pop up on the desktop.
         browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"],
+            headless=False,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--window-position=-32000,-32000",
+                "--window-size=1280,900",
+                # keep rendering while the window is off-screen or the screen is locked
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
+            ],
         )
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            viewport={"width": 1280, "height": 900},
-        )
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
         context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
         context.add_cookies(cookies)
 
         page = context.new_page()
-        page.goto(article_url, wait_until="load", timeout=30_000)
+        response = page.goto(article_url, wait_until="load", timeout=30_000)
+        if response is not None and response.status >= 400:
+            logger.warning("X returned HTTP %s for %s", response.status, article_url)
         page.wait_for_timeout(3_000)
 
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         page.wait_for_timeout(1_500)
 
         result = ""
-        # Try HTML extraction first for rich formatting
-        try:
-            html = page.locator(
-                "[data-testid='twitterArticleRichTextView']"
-            ).inner_html(timeout=10_000)
-            if html:
-                result = _html_to_markdown(html)
-        except Exception:
-            pass
-
-        # Fall back to inner_text heuristic
-        if not result or len(result) < 200:
+        for selector in _X_ARTICLE_SELECTORS:
+            loc = page.locator(selector).first
             try:
-                raw = page.locator(
-                    "[data-testid='twitterArticleRichTextView']"
-                ).inner_text(timeout=10_000)
-                if raw:
-                    fallback = _inner_text_to_markdown(raw)
+                loc.wait_for(timeout=5_000)
+            except Exception:
+                continue
+            # HTML first for rich formatting, inner_text heuristic as fallback
+            try:
+                result = _html_to_markdown(loc.inner_html())
+            except Exception:
+                result = ""
+            if len(result) < 200:
+                try:
+                    fallback = _inner_text_to_markdown(loc.inner_text())
                     if len(fallback) > len(result):
                         result = fallback
-            except Exception:
-                try:
-                    raw = page.locator("main").inner_text(timeout=5_000)
-                    if raw:
-                        result = _inner_text_to_markdown(raw)
                 except Exception:
                     pass
+            if result:
+                break
 
         browser.close()
 
