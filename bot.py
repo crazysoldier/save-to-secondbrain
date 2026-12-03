@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -92,6 +93,25 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "under *My note* and the analysis answers it.",
         parse_mode="Markdown",
     )
+
+
+async def _edit_markdown_or_plain(msg, text: str) -> None:
+    """Edit with Markdown; AI summaries can contain stray * or _, so fall back to plain text."""
+    try:
+        await msg.edit_text(text, parse_mode="Markdown")
+    except BadRequest as exc:
+        if "parse entities" not in str(exc).lower():
+            raise
+        await msg.edit_text(text)
+
+
+async def _send_note_file(update: Update, saved_path) -> None:
+    """Attach the saved note as a .md file so it can be read straight from Telegram."""
+    try:
+        with open(saved_path, "rb") as fh:
+            await update.message.reply_document(fh, filename=saved_path.name)
+    except Exception:
+        logger.exception("Could not send note file %s", saved_path)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -185,11 +205,9 @@ async def _process_url(update: Update, url: str, comment: Optional[str] = None) 
     if extraction_note:
         reply_parts.append(extraction_note)
 
-    await status_msg.edit_text(
-        "\n".join(reply_parts),
-        parse_mode="Markdown",
-    )
     logger.info("Saved %s → %s", url, saved_path)
+    await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
+    await _send_note_file(update, saved_path)
 
 
 # ── Document handler ─────────────────────────────────────────────────────────
@@ -296,11 +314,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if ai_result and ai_result.analysis:
         reply_parts.append(f"\n*Analysis:* {ai_result.analysis}")
 
-    await status_msg.edit_text(
-        "\n".join(reply_parts),
-        parse_mode="Markdown",
-    )
     logger.info("Saved PDF %s → %s", filename, saved_path)
+    await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
+    await _send_note_file(update, saved_path)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -366,7 +382,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Document.PDF, handle_document))
     app.add_handler(MessageHandler(filters.TEXT | filters.CAPTION, handle_message))
 
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
