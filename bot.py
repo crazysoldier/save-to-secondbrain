@@ -105,6 +105,15 @@ async def _edit_markdown_or_plain(msg, text: str) -> None:
         await msg.edit_text(text)
 
 
+async def _send_note_file(update: Update, saved_path) -> None:
+    """Attach the saved note as a .md file so it can be read straight from Telegram."""
+    try:
+        with open(saved_path, "rb") as fh:
+            await update.message.reply_document(fh, filename=saved_path.name)
+    except Exception:
+        logger.exception("Could not send note file %s", saved_path)
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_allowed(update):
         await update.message.reply_text("⛔ Not authorised.")
@@ -198,6 +207,7 @@ async def _process_url(update: Update, url: str, comment: Optional[str] = None) 
 
     logger.info("Saved %s → %s", url, saved_path)
     await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
+    await _send_note_file(update, saved_path)
 
 
 # ── Document handler ─────────────────────────────────────────────────────────
@@ -306,6 +316,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     logger.info("Saved PDF %s → %s", filename, saved_path)
     await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
+    await _send_note_file(update, saved_path)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -371,7 +382,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.Document.PDF, handle_document))
     app.add_handler(MessageHandler(filters.TEXT | filters.CAPTION, handle_message))
 
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
