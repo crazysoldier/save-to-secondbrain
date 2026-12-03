@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -24,6 +26,9 @@ from markdownify import markdownify as md
 logger = logging.getLogger(__name__)
 
 COOKIES_FILE = Path(__file__).parent / "session_cookies.json"
+X_FETCH_TIMEOUT_S = 90
+
+_SYSTEM_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 # X Article body, newest X web app first; "main" is the last resort
 _X_ARTICLE_SELECTORS = [
@@ -61,6 +66,25 @@ def x_session_expiry() -> Optional[float]:
     return next((float(c["expires"]) for c in cookies if c.get("name") == "auth_token"), None)
 
 
+_CODE_BLOCK = re.compile(r"```[^\n]*\n.*?```", re.DOTALL)
+
+
+def _dedupe_code_blocks(text: str) -> str:
+    """Drop a fenced code block that repeats the one right before it."""
+    out, pos, prev = [], 0, None
+    for m in _CODE_BLOCK.finditer(text):
+        between = text[pos:m.start()]
+        block = m.group(0)
+        if prev is not None and not between.strip() and block == prev:
+            pos = m.end()  # skip the duplicate and the whitespace before it
+            continue
+        out.append(between)
+        out.append(block)
+        prev, pos = block, m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _html_to_markdown(html: str) -> str:
     """Convert HTML to clean markdown preserving formatting and images."""
     # Remove TOC / table-of-contents blocks before conversion
@@ -96,12 +120,8 @@ def _html_to_markdown(html: str) -> str:
     # Collapse 3+ blank lines to 2
     text = re.sub(r"\n{3,}", "\n\n", text)
     # Deduplicate consecutive identical code blocks
-    text = re.sub(
-        r"(```[^\n]*\n(?:.*?\n)*?```)\s*\1",
-        r"\1",
-        text,
-        flags=re.DOTALL,
-    )
+    # (a regex with nested lazy quantifiers used to hang here for minutes)
+    text = _dedupe_code_blocks(text)
     # Remove common nav/cookie noise lines
     lines = text.split("\n")
     skip_patterns = re.compile(
@@ -291,6 +311,28 @@ def _inner_text_to_markdown(raw: str) -> str:
 
 def fetch_x_article(article_url: str) -> str:
     """
+    Fetch an X Article in a separate process with a hard time limit.
+
+    Playwright has hung inside the long-running bot process while the same
+    fetch works in a fresh process, so isolate it and kill it if it stalls.
+    """
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--x-article", article_url],
+            capture_output=True, text=True, timeout=X_FETCH_TIMEOUT_S,
+            cwd=str(Path(__file__).parent),
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning("X Article fetch timed out after %ss: %s", X_FETCH_TIMEOUT_S, article_url)
+        return ""
+    if proc.returncode != 0:
+        logger.warning("X Article fetch failed (exit %s): %s", proc.returncode, proc.stderr.strip()[-500:])
+        return ""
+    return proc.stdout
+
+
+def _fetch_x_article_inprocess(article_url: str) -> str:
+    """
     Load an X Article with saved cookies and return formatted markdown.
     Tries inner_html + markdownify first, falls back to inner_text heuristic.
     """
@@ -299,21 +341,29 @@ def fetch_x_article(article_url: str) -> str:
     cookies = json.loads(COOKIES_FILE.read_text())
 
     with sync_playwright() as p:
-        # X answers 403 to headless browsers (since ~2026-11-10), so open a real
-        # window, parked off-screen so it doesn't pop up on the desktop.
+        # X answers 403 to headless browsers that announce themselves as
+        # "HeadlessChrome" (since ~2026-11-10). A visible window freezes while
+        # the screen is locked, so run the installed Google Chrome headless with
+        # its normal user agent. The bundled Chromium 125 is refused either way.
+        launch_kwargs = {}
+        if Path(_SYSTEM_CHROME).exists():
+            launch_kwargs["executable_path"] = _SYSTEM_CHROME
+        else:
+            logger.warning("Google Chrome not found, X will likely refuse the bundled Chromium")
         browser = p.chromium.launch(
-            headless=False,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--window-position=-32000,-32000",
-                "--window-size=1280,900",
-                # keep rendering while the window is off-screen or the screen is locked
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--disable-background-timer-throttling",
-            ],
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+            **launch_kwargs,
         )
-        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        major = browser.version.split(".")[0]
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+            viewport={"width": 1280, "height": 900},
+        )
         context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
         )
@@ -356,3 +406,8 @@ def fetch_x_article(article_url: str) -> str:
         return ""
 
     return result
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--x-article":
+    logging.basicConfig(level=logging.WARNING)
+    sys.stdout.write(_fetch_x_article_inprocess(sys.argv[2]))

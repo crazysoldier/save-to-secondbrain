@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -92,6 +93,16 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "under *My note* and the analysis answers it.",
         parse_mode="Markdown",
     )
+
+
+async def _edit_markdown_or_plain(msg, text: str) -> None:
+    """Edit with Markdown; AI summaries can contain stray * or _, so fall back to plain text."""
+    try:
+        await msg.edit_text(text, parse_mode="Markdown")
+    except BadRequest as exc:
+        if "parse entities" not in str(exc).lower():
+            raise
+        await msg.edit_text(text)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -185,11 +196,8 @@ async def _process_url(update: Update, url: str, comment: Optional[str] = None) 
     if extraction_note:
         reply_parts.append(extraction_note)
 
-    await status_msg.edit_text(
-        "\n".join(reply_parts),
-        parse_mode="Markdown",
-    )
     logger.info("Saved %s → %s", url, saved_path)
+    await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
 
 
 # ── Document handler ─────────────────────────────────────────────────────────
@@ -296,11 +304,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if ai_result and ai_result.analysis:
         reply_parts.append(f"\n*Analysis:* {ai_result.analysis}")
 
-    await status_msg.edit_text(
-        "\n".join(reply_parts),
-        parse_mode="Markdown",
-    )
     logger.info("Saved PDF %s → %s", filename, saved_path)
+    await _edit_markdown_or_plain(status_msg, "\n".join(reply_parts))
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

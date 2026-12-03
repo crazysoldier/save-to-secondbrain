@@ -81,7 +81,7 @@ def analyze(
         return None
 
     # Truncate very long texts to stay within token limits
-    max_chars = 12_000
+    max_chars = 60_000
     truncated = text[:max_chars]
     if len(text) > max_chars:
         truncated += "\n\n[... truncated ...]"
